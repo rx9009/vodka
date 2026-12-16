@@ -41,6 +41,11 @@
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
 //! virtual functions, whose layout is checked at start ([`Layout`]).
+//!
+//! On an adapter other than NVIDIA's, NGX is answered by a front in the
+//! process instead ([`load_core`]): OptiScaler's proxy (its `dxgi.dll`),
+//! whose NGX exports send ray reconstruction to its provider, upscaling to
+//! its upscaler, and let its neural rendering plugin read every evaluate.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -54,6 +59,7 @@ use crate::console::Console;
 use crate::object::This;
 
 mod bias_mask;
+mod exposure;
 pub mod nr;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
@@ -322,7 +328,7 @@ pub fn status() -> String {
             said.push("Series S native mode unavailable. Using Quality.".to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push("DLSS is active.".to_owned()),
+            DLSS => said.push(if front() { "DLSS is active through OptiScaler.".to_owned() } else { "DLSS is active.".to_owned() }),
             FSR => said.push(crate::fsr::version().map_or("FSR is active.".to_owned(), |v| format!("FSR {v} is active."))),
             XESS => said.push(crate::xess::version().map_or("XeSS is active.".to_owned(), |v| format!("XeSS {v} is active."))),
             _ => {}
@@ -663,6 +669,8 @@ pub(crate) struct Ngx {
     preset: u32,
     negate_jitter: bool,
     rr_available: bool,
+    /// A front ([`Core::front`]) answers, not NVIDIA's core.
+    front: bool,
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -740,19 +748,90 @@ pub(super) fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Loads NGX's core: from the registry's folders, else by name.
-fn load_core() -> Result<(usize, String), String> {
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+/// NGX as it answers in this process: its module, and whether that is
+/// NVIDIA's core or a front standing in for it.
+struct Core {
+    module: usize,
+    path: String,
+    /// A proxy that exports NGX beside the system's own functions
+    /// (OptiScaler's `dxgi.dll`): it answers on any adapter, gives a
+    /// ray reconstruction evaluate to the provider its plugins
+    /// registered, and its neural rendering plugin reads every evaluate
+    /// it is hooked on.
+    front: bool,
+}
+
+/// The names a front is loaded under: OptiScaler's proxies, then NGX's
+/// own (a core another part of the process loaded).
+const FRONT_NAMES: [&str; 7] =
+    ["OptiScaler.dll", "dxgi.dll", "d3d12.dll", "winmm.dll", "version.dll", "nvngx.dll", "_nvngx.dll"];
+
+/// The file a loaded module came from.
+fn module_path(module: usize) -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut buffer = vec![0u16; 1024];
+    // SAFETY: a loaded module and a buffer of that many UTF-16 units.
+    let len = unsafe { GetModuleFileNameW(module as _, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    String::from_utf16_lossy(&buffer[..len.min(buffer.len())])
+}
+
+/// `module` as NGX, where it evaluates features; `None` where it has
+/// no NGX to give.
+fn core_of(module: usize) -> Option<Core> {
+    export(module, c"NVSDK_NGX_D3D12_EvaluateFeature").ok()?;
+    let path = module_path(module);
+    let front = export(module, c"CreateDXGIFactory2").is_ok();
+    Some(Core { module, path, front })
+}
+
+/// Loads NGX: the one asked for (`LARP_NVNGX_PATH`), NVIDIA's core from
+/// the registry's folders, a front already in the process, else by name.
+fn load_core() -> Result<Core, String> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW, GetModuleHandleW, LOAD_WITH_ALTERED_SEARCH_PATH,
+        LoadLibraryExW, LoadLibraryW,
+    };
+    if let Some(asked) = std::env::var("LARP_NVNGX_PATH").ok().filter(|p| !p.trim().is_empty()) {
+        let w = wide(&asked);
+        // SAFETY: a terminated path.
+        let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        return core_of(module as usize)
+            .ok_or_else(|| format!("LARP_NVNGX_PATH: {asked} is not NGX (no NVSDK_NGX_D3D12_EvaluateFeature)"));
+    }
     let mut tried = Vec::new();
     let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
-    for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
+    for path in named {
         let w = wide(&path);
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryW(w.as_ptr()) };
         if !module.is_null() {
-            return Ok((module as usize, path));
+            return core_of(module as usize).ok_or_else(|| format!("{path} is not NGX"));
         }
         tried.push(path);
+    }
+    for name in FRONT_NAMES {
+        let w = wide(name);
+        // SAFETY: a terminated name; the handle is not owned.
+        let module = unsafe { GetModuleHandleW(w.as_ptr()) };
+        if module.is_null() {
+            continue;
+        }
+        let Some(core) = core_of(module as usize) else { continue };
+        // Kept for the run, whoever loaded it: its functions are called
+        // until the process ends.
+        let mut pinned = std::ptr::null_mut();
+        // SAFETY: an address inside the loaded module; it writes the handle.
+        unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, module as _, &mut pinned) };
+        return Ok(core);
+    }
+    for path in ["_nvngx.dll", "nvngx.dll"] {
+        let w = wide(path);
+        // SAFETY: a terminated name.
+        let module = unsafe { LoadLibraryW(w.as_ptr()) };
+        if !module.is_null() {
+            return core_of(module as usize).ok_or_else(|| format!("{path} is not NGX"));
+        }
+        tried.push(path.to_owned());
     }
     Err(format!("no NGX core ({})", tried.join(", ")))
 }
@@ -847,10 +926,17 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
-        return Err("DLSS requires an NVIDIA adapter".to_owned());
-    }
-    let (module, core) = load_core()?;
+    // NVIDIA's core, or a front in the process (OptiScaler's proxy): on
+    // any other adapter only the front answers.
+    let core = load_core().map_err(|why| {
+        if crate::vendor::policy().vendor == crate::vendor::Vendor::Nvidia {
+            why
+        } else {
+            "DLSS needs an NVIDIA adapter, or OptiScaler's proxy in this process (its NGX front answers on any adapter)"
+                .to_owned()
+        }
+    })?;
+    let Core { module, path: core, front } = core;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
     let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
@@ -945,7 +1031,9 @@ pub fn prepare() -> Result<String, String> {
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
     let rr_capable = map.get_i32(c"SuperSamplingDenoising.Available") == Some(1);
-    let rr_available = rr_capable && rr_runtime_present(model.as_deref());
+    // A front says whether its ray reconstruction provider is there; only
+    // NVIDIA's core goes on to load nvngx_dlssd.dll itself.
+    let rr_available = rr_capable && (front || rr_runtime_present(model.as_deref()));
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     drop(held);
@@ -974,15 +1062,26 @@ pub fn prepare() -> Result<String, String> {
         preset,
         negate_jitter,
         rr_available,
+        front,
     });
+    let from = if front {
+        format!("NGX front {core} (OptiScaler's: ray reconstruction by its provider, super resolution by its upscaler)")
+    } else {
+        format!("NGX core {core}")
+    };
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
+        "{from}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         if rr_available { "available" } else { "unavailable" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
+}
+
+/// NGX answers through a front (OptiScaler's proxy), not NVIDIA's core.
+pub(crate) fn front() -> bool {
+    NGX.get().is_some_and(|ngx| ngx.front)
 }
 
 /// The title's mode pick went through the detour: `picked` is what the
@@ -1554,6 +1653,7 @@ fn ensure_feature(
             && render[0] <= f.render[0]
             && render[1] <= f.render[1]
             && (f.auto_exposure || !request.auto_exposure)
+            && (!ngx.front || !f.auto_exposure || request.auto_exposure)
             && f.packed == request.packed
     }) {
         return (slot.feature.clone(), false);
@@ -1783,6 +1883,20 @@ fn sanitize_pre_exposure(pre_exposure: f32) -> f32 {
     if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
 }
 
+/// OptiScaler's FidelityFX upscaler and its `OptiFG (Upscaler)` frame generator
+/// read the camera and upscale size from FidelityFX's parameter names. Without
+/// them it falls back to defaults (near 0.1, far 100000, 60° — swapped for an
+/// inverted depth), which makes its motion reprojection and generated frames
+/// wrong. NVIDIA's NGX ignores keys it does not know.
+fn set_fsr_frame(map: &Map, planes: [f32; 2], fov: f32, meters: f32, upscale: [u32; 2]) {
+    map.set_f32(c"FSR.cameraNear", planes[0]);
+    map.set_f32(c"FSR.cameraFar", planes[1]);
+    map.set_f32(c"FSR.cameraFovAngleVertical", fov);
+    map.set_f32(c"FSR.viewSpaceToMetersFactor", meters);
+    map.set_u32(c"FSR.upscaleSize.width", upscale[0]);
+    map.set_u32(c"FSR.upscaleSize.height", upscale[1]);
+}
+
 /// A title resource's host copy, made readable as a draw's shader view is
 /// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
 /// shaders read them in.
@@ -1841,6 +1955,11 @@ const MASK_READ: u32 = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
 const MASK_OFFSET: usize = 0xD8;
 const MASK_STATE: usize = MASK_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
 const _: () = assert!(MASK_STATE == 0x100);
+// `ffxDispatchDescUpscale.resources[5]`: reactive is 4, transparency and
+// composition is 5, output is 6.
+const TRANSPARENCY_OFFSET: usize = 0x108;
+const TRANSPARENCY_STATE: usize = TRANSPARENCY_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(TRANSPARENCY_STATE == 0x130);
 
 /// RR and its SR fallback borrow the same title texture. Restore the
 /// producer's layout once, including on a failed fallback's early return.
@@ -1861,13 +1980,24 @@ fn reactive_input<T, F: Fn(u32, u32)>(
     transition: F,
     input: impl FnOnce() -> Option<T>,
 ) -> (Option<T>, Option<RestoreMask<F>>) {
+    title_mask_input("reactive", state, placed_alias, transition, input)
+}
+
+fn title_mask_input<T, F: Fn(u32, u32)>(
+    name: &'static str,
+    state: Option<u32>,
+    placed_alias: bool,
+    transition: F,
+    input: impl FnOnce() -> Option<T>,
+) -> (Option<T>, Option<RestoreMask<F>>) {
     let Some(state) = state else { return (None, None) };
     let Some(before) = crate::ffx::texture_legacy_state(state) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
+                name,
                 state = format_args!("{state:#x}"),
-                "DLSS: skipping title reactive mask with unsupported texture state (said once)"
+                "DLSS: skipping title mask with unsupported texture state (said once)"
             );
         }
         return (None, None);
@@ -2055,7 +2185,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        let exposure = input(list, exposure);
+        let title_exposure = input(list, exposure);
+        // Where the title gives no exposure texture, its own metered scene
+        // luminance becomes a 1x1 DLSS-contract exposure texture for the
+        // OptiScaler front (its neural rendering plugin reads it).
+        let game_exposure = if title_exposure.is_none() && ngx.front {
+            crate::copyback::buffers::exposure_luma().and_then(|luma| exposure::update(list, exposure::value(luma)))
+        } else {
+            None
+        };
+        let using_game_exposure = game_exposure.is_some();
+        let exposure = title_exposure.or(game_exposure);
         let mask_state = (bias_mask::use_title()
             && !title_mask.is_null()
             && crate::resource::host_side(title_mask).is_some())
@@ -2067,16 +2207,47 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
             || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
         );
+        let title_transparency = resource(TRANSPARENCY_OFFSET);
+        let transparency_state = (bias_mask::use_title()
+            && !title_transparency.is_null()
+            && crate::resource::host_side(title_transparency).is_some())
+            .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
+        let transparency_alias = transparency_state.and_then(|_| crate::resource::alias_of(title_transparency));
+        let (transparency, restore_transparency) = title_mask_input(
+            "transparency",
+            transparency_state,
+            transparency_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, title_transparency as usize, u32::MAX, from, to),
+            || resolved_input(list, title_transparency, transparency_alias).map(ID3D12Resource::as_raw),
+        );
+        {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    reactive = !title_mask.is_null(),
+                    transparency = !title_transparency.is_null(),
+                    reactive_usable = reactive.is_some(),
+                    transparency_usable = transparency.is_some(),
+                    "DLSS: title upscaler masks (said once)"
+                );
+            }
+        }
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
-        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        let auto_exposure = if using_game_exposure {
+            false
+        } else {
+            ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none()
+        };
         let native_output = BUDGETED_OUTPUT.get().copied().filter(|_| f32::from_bits(selection() as u32) == 1.0);
         let request = feature_request(crate::console::current(), native_output, ctx.max_render, render, upscale, auto_exposure);
+        let eval_pre_exposure = if using_game_exposure { 1.0 } else { pre_exposure };
         let hdr = ctx.flags & FFX_HDR != 0;
         let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov = read(desc, 0x1A4);
+        let meters: f32 = read(desc, 0x1A8);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
         let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
         let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
@@ -2097,7 +2268,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let result = {
                     let _held = lock();
                     evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
-                        set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
+                        set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, eval_pre_exposure, reset);
+                        set_fsr_frame(&map, planes, fov, meters, upscale);
                         map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                         map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
@@ -2171,8 +2343,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let result = {
                 let _held = lock();
                 evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
-                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
+                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, eval_pre_exposure, reset);
+                    set_fsr_frame(&map, planes, fov, meters, upscale);
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
+                    if ngx.front {
+                        // OptiScaler's FFX upscaler takes the title's transparency
+                        // and composition mask by this name (VODKA's own FSR path
+                        // hands the same resource to FidelityFX).
+                        map.set_resource(
+                            c"FSR.transparencyAndComposition",
+                            transparency.unwrap_or(std::ptr::null_mut()),
+                        );
+                    }
                     // SAFETY: an open host list, a live feature and its map.
                     unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
                 })
@@ -2185,6 +2367,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
+        drop(restore_transparency);
         drop(restore_mask);
         if let Some(reset) = evaluated_reset {
             EVALUATED.fetch_add(1, Relaxed);
@@ -2327,6 +2510,166 @@ mod tests {
             assert_eq!(unavailable(backend, "none", &errors), "Not there: none.");
         }
         assert_eq!(unavailable(DLSS, "no hooks", &[OnceLock::new()]), "Not there: no hooks.");
+    }
+
+    #[test]
+    fn the_parameter_table_optiscaler_answers_with_takes_the_ngx_layout() {
+        use super::{Map, Params, probe};
+        use std::ffi::{CStr, c_void};
+        use std::sync::Mutex;
+
+        // OptiScaler's parameter table (`NVNGX_Parameter.cpp`, MSVC): numbers
+        // are read back as any numeric type, a pointer only through a
+        // pointer's Get, and the overloads sit in the table as NVIDIA's NGX
+        // (overloads in reverse order of the SDK's declarations).
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Kind {
+            F32,
+            F64,
+            Int,
+            Pointer,
+        }
+        #[repr(C)]
+        struct Table {
+            vtable: *const usize,
+            values: Mutex<Vec<(String, u64, Kind)>>,
+        }
+        thread_local! {
+            static TABLE: std::cell::Cell<*mut Table> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+        }
+        unsafe fn put(this: *mut Table, name: *const u8, bits: u64, kind: Kind) {
+            let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned();
+            let mut values = unsafe { (*this).values.lock().unwrap() };
+            values.retain(|(k, _, _)| *k != name);
+            values.push((name, bits, kind));
+        }
+        unsafe fn take(this: *const Table, name: *const u8) -> Option<(u64, Kind)> {
+            let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
+            unsafe { (*this).values.lock().unwrap() }
+                .iter()
+                .find(|(k, _, _)| k.as_str() == name)
+                .map(|(_, bits, kind)| (*bits, *kind))
+        }
+        unsafe fn number(this: *const Table, name: *const u8) -> Option<f64> {
+            unsafe { take(this, name) }.map(|(bits, kind)| match kind {
+                Kind::F32 => f64::from(f32::from_bits(bits as u32)),
+                Kind::F64 => f64::from_bits(bits),
+                Kind::Int => bits as i64 as f64,
+                Kind::Pointer => 0.0,
+            })
+        }
+        // Set: u64(7), f32(6), f64(5), u32(4), i32(3), D3D11(2), D3D12(1), void*(0).
+        unsafe extern "C" fn set_u64(t: *mut Table, n: *const u8, v: u64) {
+            unsafe { put(t, n, v, Kind::Int) }
+        }
+        unsafe extern "C" fn set_f32(t: *mut Table, n: *const u8, v: f32) {
+            unsafe { put(t, n, u64::from(v.to_bits()), Kind::F32) }
+        }
+        unsafe extern "C" fn set_f64(t: *mut Table, n: *const u8, v: f64) {
+            unsafe { put(t, n, v.to_bits(), Kind::F64) }
+        }
+        unsafe extern "C" fn set_u32(t: *mut Table, n: *const u8, v: u32) {
+            unsafe { put(t, n, u64::from(v), Kind::Int) }
+        }
+        unsafe extern "C" fn set_i32(t: *mut Table, n: *const u8, v: i32) {
+            unsafe { put(t, n, v as i64 as u64, Kind::Int) }
+        }
+        unsafe extern "C" fn set_pointer(t: *mut Table, n: *const u8, v: *const c_void) {
+            unsafe { put(t, n, v as usize as u64, Kind::Pointer) }
+        }
+        // Get: u64(15), f32(14), f64(13), u32(12), i32(11), D3D11(10), D3D12(9), void*(8).
+        unsafe extern "C" fn get_u64(t: *const Table, n: *const u8, out: *mut u64) -> u32 {
+            unsafe { number(t, n) }.map_or(1, |v| unsafe {
+                *out = v as u64;
+                0
+            })
+        }
+        unsafe extern "C" fn get_f32(t: *const Table, n: *const u8, out: *mut f32) -> u32 {
+            unsafe { number(t, n) }.map_or(1, |v| unsafe {
+                *out = v as f32;
+                0
+            })
+        }
+        unsafe extern "C" fn get_f64(t: *const Table, n: *const u8, out: *mut f64) -> u32 {
+            unsafe { number(t, n) }.map_or(1, |v| unsafe {
+                *out = v;
+                0
+            })
+        }
+        unsafe extern "C" fn get_u32(t: *const Table, n: *const u8, out: *mut u32) -> u32 {
+            unsafe { number(t, n) }.map_or(1, |v| unsafe {
+                *out = v as u32;
+                0
+            })
+        }
+        unsafe extern "C" fn get_i32(t: *const Table, n: *const u8, out: *mut i32) -> u32 {
+            unsafe { number(t, n) }.map_or(1, |v| unsafe {
+                *out = v as i32;
+                0
+            })
+        }
+        unsafe extern "C" fn get_pointer(t: *const Table, n: *const u8, out: *mut *mut c_void) -> u32 {
+            unsafe { take(t, n) }.filter(|(_, kind)| *kind == Kind::Pointer).map_or(1, |(bits, _)| unsafe {
+                *out = bits as usize as *mut c_void;
+                0
+            })
+        }
+        unsafe extern "C" fn reset(_: *mut Table) {}
+        unsafe extern "C" fn allocate(out: *mut *mut Params) -> u32 {
+            unsafe { *out = TABLE.with(|t| t.get()).cast() };
+            0
+        }
+        unsafe extern "C" fn destroy(_: *mut Params) -> u32 {
+            0
+        }
+        let table = Box::leak(Box::new(Table { vtable: std::ptr::null(), values: Mutex::new(Vec::new()) }));
+        let vtable: &'static [usize] = Box::leak(
+            [
+                set_pointer as *const (), // 0: Set(void*)
+                set_pointer as *const (), // 1: Set(ID3D12Resource*)
+                set_pointer as *const (), // 2: Set(ID3D11Resource*)
+                set_i32 as *const (),     // 3: Set(int)
+                set_u32 as *const (),     // 4: Set(unsigned int)
+                set_f64 as *const (),     // 5: Set(double)
+                set_f32 as *const (),     // 6: Set(float)
+                set_u64 as *const (),     // 7: Set(unsigned long long)
+                get_pointer as *const (), // 8: Get(void**)
+                get_pointer as *const (), // 9: Get(ID3D12Resource**)
+                get_pointer as *const (), // 10: Get(ID3D11Resource**)
+                get_i32 as *const (),     // 11: Get(int*)
+                get_u32 as *const (),     // 12: Get(unsigned int*)
+                get_f64 as *const (),     // 13: Get(double*)
+                get_f32 as *const (),     // 14: Get(float*)
+                get_u64 as *const (),     // 15: Get(unsigned long long*)
+                reset as *const (),       // 16: Reset
+            ]
+            .map(|f| f as usize)
+            .to_vec()
+            .into_boxed_slice(),
+        );
+        table.vtable = vtable.as_ptr();
+        TABLE.with(|t| t.set(std::ptr::from_mut(table)));
+
+        let layout = probe(allocate, destroy).expect("a layout");
+        assert_eq!(layout.name, "overloads in reverse order");
+
+        // What a provider reads back: jitter as a float, resources as pointers.
+        let map = Map { params: std::ptr::from_mut(table).cast(), layout };
+        map.set_f32(c"DLSS.Input.JitterOffsetX", -0.25);
+        map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", 1280);
+        map.set_i32(c"Reset", 1);
+        map.set_resource(c"DLSS.Input.Depth", 0x1234_5678_9abc as *mut c_void);
+        map.set_pointer(c"DLSS.Input.WorldToViewMatrix", 0xfeed_face as *const c_void);
+        assert_eq!(map.get_i32(c"Reset"), Some(1));
+        assert_eq!(map.get_u32(c"DLSS.Render.Subrect.Dimensions.Width"), Some(1280));
+        let stored = |name: &str| {
+            let name = std::ffi::CString::new(name).unwrap();
+            unsafe { take(table, name.as_ptr().cast()) }
+                .unwrap_or_else(|| panic!("{} is not in the table", name.to_string_lossy()))
+        };
+        assert_eq!(stored("DLSS.Input.JitterOffsetX"), (u64::from((-0.25f32).to_bits()), Kind::F32));
+        assert_eq!(stored("DLSS.Input.Depth"), (0x1234_5678_9abc, Kind::Pointer));
+        assert_eq!(stored("DLSS.Input.WorldToViewMatrix"), (0xfeed_face, Kind::Pointer));
     }
 
     #[test]

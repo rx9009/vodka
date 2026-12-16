@@ -483,6 +483,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3440x1440", size(3440, 1440)),
+            c("2868x1320", size(2868, 1320)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1200", size(1920, 1200)),
@@ -1139,7 +1140,10 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
+                assert!(
+                    w * 10 == h * 16 || (w, h) == (3440, 1440) || (w, h) == (2868, 1320),
+                    "{w}x{h}"
+                );
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }

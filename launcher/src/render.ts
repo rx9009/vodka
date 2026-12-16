@@ -109,6 +109,13 @@ function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
 }
 
+// OptiScaler's proxy beside the runtime answers DLSS on any adapter: ray
+// reconstruction by its provider, neural rendering by its plugin. DLSS frame
+// generation and NVIDIA's own features still need an RTX card.
+function dlssThroughOptiscaler(): boolean {
+  return !isNvidiaGpu() && !!state.boot?.platform?.optiscaler
+}
+
 // Keep workstation models and suffixes in sync with dlss/nr/runtime.rs.
 function neuralRenderingGpu(gpu: string): boolean {
   const name = gpu.replace(/\0+$/, '').replace(/[ \t\n\r\f]+/g, ' ').replace(/^ | $/g, '')
@@ -319,7 +326,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (key === 'neural_rendering_scale' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
-  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+  const rtxOnly = ['dlssPreset', 'dlssInt8', 'reflex', 'mfgUnlocker', 'useMfgUnlocker']
+  if (!dlssThroughOptiscaler()) rtxOnly.push('ray_reconstruction')
+  if (!isNvidiaGpu() && rtxOnly.includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
@@ -373,8 +382,10 @@ function renderSegmentedHtml(
 ): string {
   const label = kind === 'setting' ? state.definitions.get(key)?.label : launchFields.find(f => f.key === key)?.label
   if (!isNvidiaGpu() && (key === 'upscaler' || key === 'frame_generator')) {
-    options = options.filter(option => option.value !== 'dlss')
-    if (key === 'upscaler' && current === 'dlss') current = 'default'
+    if (key === 'frame_generator' || !dlssThroughOptiscaler()) {
+      options = options.filter(option => option.value !== 'dlss')
+      if (key === 'upscaler' && current === 'dlss') current = 'default'
+    }
   }
   if (key === 'frame_generation' && options.some(opt => opt.value === current && opt.disabled)) current = '2x'
   if (key === 'upscaler_sharpener' && (settingValue('upscaler') === 'fsr' || !isNvidiaGpu())) {

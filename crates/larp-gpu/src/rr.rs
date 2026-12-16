@@ -87,7 +87,13 @@ pub(crate) fn ready() -> bool {
 
 pub fn status() -> String {
     if !crate::dlss::rr_available() {
-        return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();
+        return if crate::dlss::front() {
+            "Unavailable (OptiScaler has no ray reconstruction provider; OtterRR.asi belongs in its plugins folder, \
+             with LoadAsiPlugins on)."
+                .to_owned()
+        } else {
+            "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned()
+        };
     }
     if GIVEN_UP.load(Relaxed) {
         return "Fell back to DLSS SR after driver refusals.".to_owned();
@@ -98,7 +104,8 @@ pub fn status() -> String {
     let used = USED.load(Relaxed);
     let fell = FELL_BACK.load(Relaxed);
     if used > 0 {
-        format!("Active ({used} upscalings, {fell} SR fallbacks).")
+        let by = if crate::dlss::front() { " through OptiScaler" } else { "" };
+        format!("Active{by} ({used} upscalings, {fell} SR fallbacks).")
     } else {
         "On (waiting for G-buffer pass).".to_owned()
     }

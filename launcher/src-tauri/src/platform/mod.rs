@@ -57,9 +57,20 @@ pub(crate) struct Capabilities {
     import_path: Option<PathBuf>,
     key_hints: Vec<(&'static str, &'static str)>,
     messages: Vec<(&'static str, String)>,
+    /// OptiScaler's proxy beside the runtime, with its ini: loaded into the
+    /// game's process, its NGX front lets DLSS answer on any adapter (ray
+    /// reconstruction by its provider, neural rendering by its plugin).
+    optiscaler: bool,
 }
+/// OptiScaler's proxy is installed beside the runtime: its NGX front then
+/// answers DLSS in the game's process on any adapter.
+fn optiscaler_beside(root: &Path) -> bool {
+    root.join("dxgi.dll").is_file() && root.join("OptiScaler.ini").is_file()
+}
+
 pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
     let root = c.paths.larp_exe.parent().map(Path::to_owned);
+    let optiscaler = root.as_deref().is_some_and(optiscaler_beside);
     let facts = Capabilities {
         update_mode: "automatic",
         archive: "vodka-win64.zip",
@@ -81,6 +92,7 @@ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
         import_path: None,
         key_hints: vec![("search", "Ctrl+K")],
         messages: vec![],
+        optiscaler,
     };
     host_facts(base, c, facts)
 }
@@ -134,4 +146,19 @@ pub(crate) fn import_launcher_settings(state: State<'_, Launcher>, import: bool)
         return Err("Stop the active operation first".into());
     }
     reply(accept(&state.base, import))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::optiscaler_beside;
+
+    #[test]
+    fn optiscaler_is_its_proxy_and_ini_beside_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!optiscaler_beside(dir.path()));
+        std::fs::write(dir.path().join("dxgi.dll"), b"").unwrap();
+        assert!(!optiscaler_beside(dir.path()));
+        std::fs::write(dir.path().join("OptiScaler.ini"), b"").unwrap();
+        assert!(optiscaler_beside(dir.path()));
+    }
 }

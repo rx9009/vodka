@@ -52,3 +52,7 @@ node_modules/
 /warm-manifest-v2-*.bin
 /blobs/
 /blobs-*/
+
+# Local session and package-manager state.
+/.zcode/
+/.pnpm-store/

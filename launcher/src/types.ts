@@ -112,6 +112,8 @@ export interface PlatformFacts {
   importPath: string | null
   keyHints: [string, string][]
   messages: [string, string][]
+  // OptiScaler's proxy beside the runtime: DLSS then answers on any adapter.
+  optiscaler: boolean
 }
 
 export interface Config {

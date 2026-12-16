@@ -9,7 +9,7 @@ import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
-  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
+  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu', 'dlssThroughOptiscaler',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
   'saveSegmentedSetting', 'setLaunchOptionValue',
@@ -365,6 +365,66 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
   app.saveTitleSetting('neural_rendering_scale', '25%')
   assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })
   assert.equal(app.settingValue('neural_rendering'), 'on')
+})
+
+test('DLSS and Ray Reconstruction answer on AMD or Intel only beside OptiScaler’s proxy; NVIDIA’s own features stay RTX-only', () => {
+  const rtxHint = 'DLSS needs an RTX card. FSR works on most GPUs.'
+  const dlssHint = 'Only when Upscaler is set to DLSS or Auto.'
+  const dim = (gpu, optiscaler, saved = {}) => {
+    const app = launcher(gpu, saved)
+    app.config = { launch: {} }
+    app.boot = { platform: { optiscaler } }
+    return key => app.getFieldDimState(key)
+  }
+  // What the upscaler choice offers, and which of its values it shows.
+  const upscaler = (gpu, optiscaler) => {
+    const app = launcher(gpu, { upscaler: 'dlss' })
+    app.boot = { platform: { optiscaler } }
+    app.renderChoices = (_kind, _key, _label, current, options) => ({ current, values: options.map(o => o.value) })
+    return {
+      upscaler: app.renderSegmentedHtml('setting', 'upscaler', 'dlss', segmentedTitleControls.upscaler),
+      generator: app.renderSegmentedHtml('setting', 'frame_generator', 'dlss', segmentedTitleControls.frame_generator),
+    }
+  }
+  const every = ['default', 'off', 'dlss', 'fsr', 'xess']
+  for (const gpu of [amd, intel]) {
+    for (const choice of ['default', 'dlss', 'fsr']) {
+      const without = dim(gpu, false, { upscaler: choice })('ray_reconstruction')
+      assert.equal(without.disabled, true)
+      assert.equal(without.offHint, rtxHint)
+    }
+    for (const choice of ['default', 'dlss']) {
+      const withProxy = dim(gpu, true, { upscaler: choice })('ray_reconstruction')
+      assert.equal(withProxy.disabled, false, choice)
+      assert.equal(withProxy.offHint, undefined)
+    }
+    for (const choice of ['fsr', 'xess', 'off']) {
+      const withProxy = dim(gpu, true, { upscaler: choice })('ray_reconstruction')
+      assert.equal(withProxy.disabled, true, choice)
+      assert.equal(withProxy.offHint, dlssHint)
+    }
+    // The proxy answers DLSS only: NVIDIA's presets, INT8, Reflex, MFG-Unlocker and
+    // Neural Rendering keep their card, and DLSS Frame Generation is not offered.
+    for (const key of ['dlssPreset', 'dlssInt8', 'reflex', 'mfgUnlocker', 'useMfgUnlocker']) {
+      const withProxy = dim(gpu, true, { upscaler: 'dlss', frame_generation: '2x' })(key)
+      assert.equal(withProxy.disabled, true, key)
+      assert.equal(withProxy.offHint, rtxHint, key)
+    }
+    assert.equal(dim(gpu, true, { upscaler: 'dlss' })('neural_rendering').disabled, true)
+
+    assert.deepEqual(upscaler(gpu, false).upscaler.values, ['default', 'off', 'fsr', 'xess'])
+    assert.equal(upscaler(gpu, false).upscaler.current, 'default')
+    assert.deepEqual(upscaler(gpu, true).upscaler.values, every)
+    assert.equal(upscaler(gpu, true).upscaler.current, 'dlss')
+    for (const optiscaler of [false, true]) assert.equal(upscaler(gpu, optiscaler).generator.values.includes('dlss'), false)
+  }
+  for (const optiscaler of [false, true]) {
+    const rtx = launcher(nvidia, { upscaler: 'dlss', ray_reconstruction: 'on' })
+    rtx.config = { launch: {} }
+    rtx.boot = { platform: { optiscaler } }
+    assert.equal(rtx.getFieldDimState('ray_reconstruction').disabled, false)
+    assert.deepEqual(upscaler(nvidia, optiscaler).upscaler.values, every)
+  }
 })
 
 test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {

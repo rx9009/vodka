@@ -66,10 +66,11 @@
 //! reads, which names it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
 
 use crate::host::HostList;
 use crate::resource::HostTexture;
@@ -187,6 +188,9 @@ pub(crate) struct Kept {
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// The title's exposure metering target: a 1x1 RGBA32F read-mapped
+    /// texture holding `[average luminance, log2(luminance), ...]`.
+    exposure: bool,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
@@ -295,13 +299,43 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     add(ASKED + case as usize, 1);
     if let Some(k) = kept().by_resource.get(&resource) {
         add(AGAIN, 1);
+        note_exposure(k);
         return Ok(k.data);
     }
     let made = make_kept(resource, case);
     if made.is_err() {
         add(REFUSED, 1);
+    } else if let Some(k) = kept().by_resource.get(&resource) {
+        note_exposure(k);
     }
     made
+}
+
+/// The title's latest exposure-metered scene luminance, while its metering
+/// target is alive and has been read since its last write.
+static EXPOSURE_LUMA: AtomicU32 = AtomicU32::new(0);
+
+/// Reads the exposure target's first texel (average luminance, its log2)
+/// from the readback buffer the title just mapped and keeps a sane value.
+fn note_exposure(k: &Kept) {
+    if !k.exposure {
+        return;
+    }
+    // SAFETY: the readback buffer holds a full 256-byte row and is mapped
+    // CPU-readable; the texel is RGBA32F at offset 0.
+    let (luma, log_luma) = unsafe {
+        let p = k.data as *const f32;
+        (std::ptr::read_volatile(p), std::ptr::read_volatile(p.add(1)))
+    };
+    if luma.is_finite() && luma > 0.0 && log_luma.is_finite() && (log_luma - luma.log2()).abs() < 1.0 {
+        EXPOSURE_LUMA.store(luma.to_bits(), Release);
+    }
+}
+
+/// The title's latest exposure-metered scene luminance, if one has been read.
+pub(crate) fn exposure_luma() -> Option<f32> {
+    let bits = EXPOSURE_LUMA.load(Acquire);
+    (bits != 0).then(|| f32::from_bits(bits)).filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
@@ -324,6 +358,12 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
+    let exposure = matches!(case, Case::ReadMap)
+        && d.Format == DXGI_FORMAT_R32G32B32A32_FLOAT
+        && d.Width == 1
+        && d.Height == 1
+        && d.MipLevels == 1
+        && d.DepthOrArraySize == 1;
     let parts = u32::from(d.MipLevels).max(1)
         * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     if parts > 1 {
@@ -386,6 +426,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        exposure,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -436,6 +477,9 @@ pub(crate) fn forget(resource: usize) {
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
+    if k.exposure {
+        EXPOSURE_LUMA.store(0, Release);
+    }
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
