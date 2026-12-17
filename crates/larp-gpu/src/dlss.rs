@@ -928,14 +928,19 @@ pub fn prepare() -> Result<String, String> {
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     // NVIDIA's core, or a front in the process (OptiScaler's proxy): on
     // any other adapter only the front answers.
-    let core = load_core().map_err(|why| {
-        if crate::vendor::policy().vendor == crate::vendor::Vendor::Nvidia {
-            why
+    let loaded = load_core();
+    let core = {
+        if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
+            // On another adapter only a front in the process (OptiScaler's
+            // proxy) can answer; name it in the error.
+            loaded.map_err(|_| {
+                "DLSS needs an NVIDIA adapter, or OptiScaler's proxy in this process (its NGX front answers on any adapter)"
+                    .to_owned()
+            })?
         } else {
-            "DLSS needs an NVIDIA adapter, or OptiScaler's proxy in this process (its NGX front answers on any adapter)"
-                .to_owned()
+            loaded?
         }
-    })?;
+    };
     let Core { module, path: core, front } = core;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
