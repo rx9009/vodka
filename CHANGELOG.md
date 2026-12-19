@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### DLSS on Radeon through OptiScaler's NGX front
+- On a non-NVIDIA adapter DLSS no longer stops at "DLSS requires an NVIDIA adapter". Where OptiScaler's proxy is loaded in the process (its `dxgi.dll` and `OptiScaler.ini` beside `vodka.exe`, `[Spoofing] Dxgi=false`), VODKA's NGX calls go to OptiScaler's front, which answers on any adapter: Ray Reconstruction comes from its provider (`OtterRR.asi` or OpenRR's `openrr-amd.asi` in `OptiScaler\plugins`), Super Resolution from its upscaler, and `dlssnr-amd.asi` reads the same evaluate for Neural Rendering, as in any game. `LARP_NVNGX_PATH` names an NGX front by path. The start-up probe keeps choosing the public SDK's parameter-table order there (test added); NVIDIA's core is found and used as before.
+- Launcher: with `dxgi.dll` and `OptiScaler.ini` beside the runtime, **DLSS** is offered and **Ray Reconstruction** can be turned on on AMD and Intel. DLSS Frame Generation, Reflex, the DLSS presets, INT8 and Neural Rendering stay RTX-only.
+- The settings menu says when DLSS answers through OptiScaler, and why Ray Reconstruction is missing there (no provider in OptiScaler's plugins folder).
+
+### Game exposure for the NGX front's neural rendering
+- Where the title passes no exposure texture to DLSS and the front answers (`dxgi.dll` of OptiScaler beside the runtime), VODKA now reads the title's 1x1 read-mapped exposure meter targets (avgLuma, log2), turns `EV = 0.18 / (luma * 0.82)` into a 1x1 R32_FLOAT `ExposureTexture`, and evaluates with AutoExposure off, so `dlssnr-amd`'s neural rendering feed gets a real exposure instead of a default one. NVIDIA's core path is unchanged.
+
+### Local AMD notes
+- The AMD glass-flicker fixes (#1928 tinted-glass exception, #2573 Wave32 pixel lane mask) were ported locally for v0.7.5/0.7.6 and are now upstream in 0.7.7 (`kill_exclusions` on native AMD beyond RDNA 2, `v_mbcnt` lane mask); the local copies were dropped in the 0.7.7 rebase.
+
+
 ## 0.8.1 - Launcher startup crash fix with mod proxies and native Ultrawide Auto resolution
 
 **Upgrade from v0.8.0.** Keep your shader cache. Zero shader or runtime changes (all 25,904 verified programs and existing driver pipelines stay 100% warm).
@@ -107,19 +121,6 @@ Thanks to VGLALALA (@ddxsuperman) for maintaining [vodka-rdna](https://github.co
   - `fast-drive` (180 km/h): **36.78 FPS** vs 32.55 FPS (**+13.0%**), p99 **42.88 ms** vs 59.20 ms (**-27.6%**), hitches >= 50 ms **10** vs 135 (**-92.6%**), hitches >= 100 ms **0** vs 6, worst frame **74.2 ms** vs 3,410.7 ms.
   - VRAM: `card_mb` median **5,655 MB** vs 6,572 MB (**-917 MB**), `Copies` peak **746 MB** vs 1,194 MB (**-448 MB**), `RayTracing` peak **391 MB** vs 729 MB (**-338 MB**), `Bind` peak **136 MB** vs 232 MB (**-96 MB**), **0 VRAM pressure events** (`+438 MB` min headroom vs 11 pressure events / `-56 MB` in v0.7.6).
 - **Separate visual + MP4 video gate (`vodka-gate` + `vodka-rain-gate`, `shader_misses=0`):** Confirmed lit bathroom mirror reflections, clean open-water transmission (`#2585`), sharp highway signs (`#1099`), clean overcast rain reflections, and zero VRAM-full banner during downtown and fast-drive runs.
-
-## Unreleased
-
-### DLSS on Radeon through OptiScaler's NGX front
-- On a non-NVIDIA adapter DLSS no longer stops at "DLSS requires an NVIDIA adapter". Where OptiScaler's proxy is loaded in the process (its `dxgi.dll` and `OptiScaler.ini` beside `vodka.exe`, `[Spoofing] Dxgi=false`), VODKA's NGX calls go to OptiScaler's front, which answers on any adapter: Ray Reconstruction comes from its provider (`OtterRR.asi` or OpenRR's `openrr-amd.asi` in `OptiScaler\plugins`), Super Resolution from its upscaler, and `dlssnr-amd.asi` reads the same evaluate for Neural Rendering, as in any game. `LARP_NVNGX_PATH` names an NGX front by path. The start-up probe keeps choosing the public SDK's parameter-table order there (test added); NVIDIA's core is found and used as before.
-- Launcher: with `dxgi.dll` and `OptiScaler.ini` beside the runtime, **DLSS** is offered and **Ray Reconstruction** can be turned on on AMD and Intel. DLSS Frame Generation, Reflex, the DLSS presets, INT8 and Neural Rendering stay RTX-only.
-- The settings menu says when DLSS answers through OptiScaler, and why Ray Reconstruction is missing there (no provider in OptiScaler's plugins folder).
-
-### Game exposure for the NGX front's neural rendering
-- Where the title passes no exposure texture to DLSS and the front answers (`dxgi.dll` of OptiScaler beside the runtime), VODKA now reads the title's 1x1 read-mapped exposure meter targets (avgLuma, log2), turns `EV = 0.18 / (luma * 0.82)` into a 1x1 R32_FLOAT `ExposureTexture`, and evaluates with AutoExposure off, so `dlssnr-amd`'s neural rendering feed gets a real exposure instead of a default one. NVIDIA's core path is unchanged.
-
-### Local AMD notes
-- The AMD glass-flicker fixes (#1928 tinted-glass exception, #2573 Wave32 pixel lane mask) were ported locally for v0.7.5/0.7.6 and are now upstream in 0.7.7 (`kill_exclusions` on native AMD beyond RDNA 2, `v_mbcnt` lane mask); the local copies were dropped in the 0.7.7 rebase.
 
 ## 0.7.6 - Driving texture streaming & freeze fix, promoted-cache hardening, SMT/hybrid audio hardening, Auto Perf Alerts & stability fixes
 
