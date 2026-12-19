@@ -97,6 +97,7 @@ test('FSR offers NIS on Radeon and RTX without changing the saved DLSS filter', 
   const context = {
     config: { launch: {} }, definitions: new Map(),
     settingValue: key => values[key], hdrSliderFields, renderChoices, t,
+    dlssThroughOptiscaler: () => false,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), context)
   for (const nvidia of [false, true]) {
